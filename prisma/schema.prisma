@@ -1,0 +1,371 @@
+// Nexus GSM — catalog schema (Phase 1).
+// Postgres-compatible by construction: NO Prisma enums (statuses are strings
+// validated by TS unions + Zod at the boundaries), NO Decimal (money is
+// integer bani). The SQLite→Postgres switch is config, not a migration project.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+// The device-model nomenclature is the catalog backbone: phones link to the
+// model they ARE, accessories link to the models they FIT, and the future
+// repairs module will price by model — one list, reused everywhere.
+model DeviceModel {
+  id        String   @id @default(cuid())
+  brand     String
+  name      String
+  slug      String   @unique
+  createdAt DateTime @default(now())
+
+  phones        Product[]
+  compatibleFor AccessoryCompatibility[]
+
+  @@unique([brand, name])
+}
+
+model Category {
+  id        String  @id @default(cuid())
+  name      String
+  slug      String  @unique
+  sortOrder Int     @default(0)
+  parentId  String?
+
+  parent   Category?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children Category[] @relation("CategoryTree")
+  products Product[]
+}
+
+model Product {
+  id             String   @id @default(cuid())
+  title          String
+  slug           String   @unique
+  description    String
+  brand          String
+  // DRAFT | ACTIV | ARHIVAT — see src/lib/domain (validated at boundaries)
+  status         String   @default("DRAFT")
+  warrantyMonths Int      @default(24)
+  // Phones are serialized per-IMEI (StockUnit); accessories use Variant.stock.
+  isPhone        Boolean  @default(false)
+  categoryId     String
+  deviceModelId  String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  category       Category                 @relation(fields: [categoryId], references: [id])
+  deviceModel    DeviceModel?             @relation(fields: [deviceModelId], references: [id])
+  images         ProductImage[]
+  variants       Variant[]
+  compatibleWith AccessoryCompatibility[]
+  wishlistedBy   WishlistItem[]
+  reviews        Review[]
+
+  @@index([categoryId, status])
+}
+
+model ProductImage {
+  id        String @id @default(cuid())
+  productId String
+  url       String
+  alt       String @default("")
+  sortOrder Int    @default(0)
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId, sortOrder])
+}
+
+// A variant is the sellable thing: its own SKU, price and stock.
+// Condition is a first-class dimension (NOU | SWAP | SH | REFURBISHED with
+// grade A_PLUS | A | B | C and battery %) — for second-hand phones each
+// physical piece is effectively unique: one variant with stock 1 + one IMEI.
+model Variant {
+  id            String  @id @default(cuid())
+  productId     String
+  sku           String  @unique
+  priceBani     Int
+  compareAtBani Int?
+  stock         Int     @default(0)
+  storageGb     Int?
+  color         String?
+  condition     String  @default("NOU")
+  grade         String?
+  batteryPct    Int?
+  imageUrl      String?
+
+  product      Product        @relation(fields: [productId], references: [id], onDelete: Cascade)
+  stockUnits   StockUnit[]
+  priceHistory PriceHistory[]
+  cartItems    CartItem[]
+  orderItems   OrderItem[]
+
+  @@index([productId])
+}
+
+// One physical phone = one row. Selling binds an order to a specific IMEI,
+// which makes double-selling the same device structurally impossible.
+model StockUnit {
+  id          String   @id @default(cuid())
+  variantId   String
+  orderItemId String?
+  imei        String   @unique
+  // IN_STOC | REZERVAT | VANDUT | RETURNAT
+  status     String   @default("IN_STOC")
+  batteryPct Int?
+  note       String?
+  createdAt  DateTime @default(now())
+
+  variant   Variant    @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  orderItem OrderItem? @relation(fields: [orderItemId], references: [id], onDelete: SetNull)
+
+  @@index([variantId, status])
+}
+
+// m:n — which device models an accessory (case, film…) fits.
+model AccessoryCompatibility {
+  productId     String
+  deviceModelId String
+
+  product     Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
+  deviceModel DeviceModel @relation(fields: [deviceModelId], references: [id], onDelete: Cascade)
+
+  @@id([productId, deviceModelId])
+}
+
+// Every price change is journaled — feeds the Omnibus reference price
+// (struck-through price must be the lowest of the last 30 days).
+model PriceHistory {
+  id        String   @id @default(cuid())
+  variantId String
+  priceBani Int
+  from      DateTime @default(now())
+
+  variant Variant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@index([variantId, from])
+}
+
+// ── Cart (Phase 2) ────────────────────────────────────────────────────
+// Guest-friendly: the cart hangs off an opaque cookie token, not a user.
+model Cart {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  items CartItem[]
+}
+
+model CartItem {
+  id        String   @id @default(cuid())
+  cartId    String
+  variantId String
+  quantity  Int
+  createdAt DateTime @default(now())
+
+  cart    Cart    @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  variant Variant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@unique([cartId, variantId])
+}
+
+// ── Orders (Phase 3) ──────────────────────────────────────────────────
+// Prices/totals are SNAPSHOTS computed server-side inside the placement
+// transaction — never taken from the client.
+model Order {
+  id             String   @id @default(cuid())
+  code           String   @unique
+  userId         String?
+  // NOUA | CONFIRMATA | IN_PREGATIRE | EXPEDIATA | LIVRATA | ANULATA | RETURNATA
+  orderStatus    String   @default("NOUA")
+  // IN_ASTEPTARE | PLATITA | RAMBURSATA | ESUATA
+  paymentStatus  String   @default("IN_ASTEPTARE")
+  paymentMethod  String
+  shippingMethod String
+  email          String
+  phone          String
+  firstName      String
+  lastName       String
+  shipStreet     String   @default("")
+  shipCity       String   @default("")
+  shipCounty     String   @default("")
+  shipZip        String   @default("")
+  easyboxNote    String   @default("")
+  // PF | PJ
+  billingType    String   @default("PF")
+  companyName    String   @default("")
+  companyCui     String   @default("")
+  companyRegCom  String   @default("")
+  companyAddress String   @default("")
+  subtotalBani   Int
+  discountBani   Int      @default(0)
+  couponCode     String   @default("")
+  shippingBani   Int
+  codFeeBani     Int
+  totalBani      Int
+  customerNote   String   @default("")
+  internalNote   String   @default("")
+  awbNumber      String   @default("")
+  awbCourier     String   @default("")
+  // Fiscal invoice (set once by ensureInvoiceForOrder; demo series "DEMO")
+  invoiceSeries  String?
+  invoiceNumber  String?
+  invoiceUrl     String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  items OrderItem[]
+  user  User?       @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([email])
+  @@index([orderStatus])
+}
+
+model OrderItem {
+  id              String  @id @default(cuid())
+  orderId         String
+  variantId       String?
+  titleSnapshot   String
+  variantSnapshot String  @default("")
+  unitPriceBani   Int
+  quantity        Int
+
+  order      Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  variant    Variant?    @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  stockUnits StockUnit[]
+}
+
+// ── Accounts & email (Phase 4) ────────────────────────────────────────
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String?
+  firstName    String   @default("")
+  lastName     String   @default("")
+  phone        String   @default("")
+  // CLIENT | STAFF | OWNER
+  role         String   @default("CLIENT")
+  addrStreet   String   @default("")
+  addrCity     String   @default("")
+  addrCounty   String   @default("")
+  addrZip      String   @default("")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  orders    Order[]
+  wishlist  WishlistItem[]
+  setTokens SetPasswordToken[]
+}
+
+// Single-use, expiring, HASHED set-password tokens (256-bit random,
+// SHA-256 stored). Issued from the order-confirmation email.
+model SetPasswordToken {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  email     String
+  userId    String?
+  orderCode String    @default("")
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([email])
+}
+
+model WishlistItem {
+  id        String   @id @default(cuid())
+  userId    String
+  productId String
+  createdAt DateTime @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, productId])
+}
+
+// Demo-visible outbox: every "sent" email is journaled so the demo can
+// prove the flow without a real email key (console provider also logs).
+model EmailLog {
+  id        String   @id @default(cuid())
+  toEmail   String
+  subject   String
+  bodyHtml  String
+  createdAt DateTime @default(now())
+}
+
+// ── Admin ops (Phases 5-7) ────────────────────────────────────────────
+// Manual stock changes are never silent edits: every adjustment carries
+// a reason and an author — answers "who changed the stock and why".
+model StockAdjustment {
+  id        String   @id @default(cuid())
+  variantId String
+  delta     Int
+  reason    String
+  byUserId  String
+  createdAt DateTime @default(now())
+
+  @@index([variantId, createdAt])
+}
+
+// Append-only audit trail for admin actions (owner-visible).
+model AuditLog {
+  id        String   @id @default(cuid())
+  byUserId  String
+  byEmail   String
+  action    String
+  subject   String   @default("")
+  detail    String   @default("")
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+// Key/value shop settings editable from the admin (shipping fees etc.).
+model Setting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+// ── Reviews (Phase 8) ─────────────────────────────────────────────────
+// Moderated by default (manual approval ON — Omnibus/L363 requires shops
+// to state how review authenticity is checked). "Verified buyer" =
+// a LIVRATA order with the same email contains this product.
+model Review {
+  id         String   @id @default(cuid())
+  productId  String
+  authorName String
+  email      String
+  rating     Int
+  text       String
+  // IN_ASTEPTARE | APROBATA | RESPINSA
+  status     String   @default("IN_ASTEPTARE")
+  verified   Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId, status])
+}
+
+// ── Discount coupons (COMPLET tier) ──────────────────────────────────
+model Coupon {
+  id              String    @id @default(cuid())
+  code            String    @unique
+  // PROCENT | SUMA_FIXA
+  type            String
+  value           Int
+  minSubtotalBani Int       @default(0)
+  maxUses         Int?
+  usedCount       Int       @default(0)
+  expiresAt       DateTime?
+  active          Boolean   @default(true)
+  createdAt       DateTime  @default(now())
+}
